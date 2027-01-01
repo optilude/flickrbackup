@@ -1,7 +1,7 @@
 Flickr Incremental Backup
 =========================
 
-A tool to incrementally backup your photos from `Flickr <http://flickr.com>`_.
+A tool for incremental photo and video backups from `Flickr <https://www.flickr.com/>`_.
 
 NOTE: Due to possible abuse, the default API key may not work. You are encouraged
 to create your own private API key in Flickr settings and use it as described
@@ -10,23 +10,22 @@ below.
 Installation
 -------------
 
-Requires Python 3 and `pip`.
+Requires Python 3 and ``pip``::
 
     $ pip install flickrbackup
 
-For the web session authentication feature (see below, you'll also need
-Selenium and a compatible web driver (Chrome or Firefox)::
+To capture a browser session, also install Selenium::
 
     $ pip install selenium
 
-Make sure you have Chrome/Chromium or Firefox installed, as these are used
-for capturing authenticated sessions.
+Session capture requires Chrome/Chromium or Firefox and a compatible WebDriver.
 
 Usage
 -----
 
-Note: You must have a Flickr Pro account to use this tool, since Flickr only
-allows access to original-scale images for Pro members.
+Flickr limits which originals are available through its API, depending on the
+account type and download permissions. For a complete export of your own
+originals, use `Request My Flickr Data <https://www.flickrhelp.com/hc/en-us/articles/4404079675156-Downloading-content-from-Flickr>`_.
 
 The first time you run flickrbackup, you should specify a start date, using the
 format ``YYYY-MM-DD``::
@@ -39,8 +38,8 @@ by Flickr, which you must type into the console. This token is saved for future
 use so you shouldn't need any manual intervention again, unless you or Flickr
 revoke the token.
 
-Once authorised, flickrbackup will download all photos and videos for the
-authorised account that have been created or updated on or after the "from" date
+Once authorised, flickrbackup will download available photos and videos for the
+authorised account that have been created or updated on or after the start date
 (February 28th, 2012 in this case) into the directory specified (``photos`` in
 this case). Items are organised into subfolders by set and the year, month and
 day they were taken. If an item appears in multiple sets, it will be copied into
@@ -48,10 +47,10 @@ both set directories. Metadata such as the title, description, tags and other
 information will be placed in a file with a ``.txt`` extension next to the image
 file. The image file name is based on the Flickr id of the image.
 
-After the first successful run, a special file named ``.stamp`` will be placed
-in the download directory, containing the date of the last backup. This allows
-flickrbackup to be run again without the ``-f`` argument, for example in a
-scheduled nightly "cron" job, picking up from where it left off::
+An incremental run writes a ``.stamp`` file containing the date it started.
+An incomplete favorites run leaves the stamp unchanged; a regular account
+backup that finishes with individual download failures still updates it.
+Subsequent scheduled runs can pick up from that date without ``-f``::
 
     $ flickrbackup.py /path/to/photos
 
@@ -65,13 +64,12 @@ amount of information output)::
 
     $ flickrbackup.py -l /var/log/flickrbackup.log /path/to/photos
 
-The log file will contain the type of message (e.g. ``INFO`` for informational
-messages or ``WARN`` for warnings) and the date and time of the message as well.
+The log file includes a timestamp and level (for example, ``INFO`` or
+``WARNING``).
 
-What if there are errors, e.g. due to a temporary conneciton problem?
-flickrbackup will attempt to download them again (you can control how many times
-or turn this off using the ``--retry`` option; the default is to retry once),
-but if there are still errors they will be printed to the console/log file.
+Failed downloads are retried once by default. Use ``--retry N`` to change
+the retry count or ``--retry 0`` to disable retries. Remaining failures are
+logged.
 
 We can store a list of the ids of the photos and videos that were not correctly
 processed by using the ``--error-file`` (``-e``) flag::
@@ -83,36 +81,45 @@ Later, we can attempt to manually re-process just these photos using the
 
     $ flickrbackup.py --download /path/to/photos/errors.txt /path/to/photos
 
-If this succeeds, you should delete ``errors.txt``, since the ``-e`` option
-will always append to, not replace, this file.
+``--error-file`` appends to the file. When retrying, use a different output
+file to keep only the IDs that still fail.
 
-As of version 0.10 it is also possible to download the authenticated user'
-favorite photos (which could be uploaded by another user). In this case,
-files are always organised by date and not set::
+Backing up favorites
+~~~~~~~~~~~~~~~~~~~~
 
-    $ flickrbackup.py --favorites /path/to/faves
+``--favorites`` backs up the favorites of the primary account selected by
+``--username`` or ``--token-cache``. Files are organised by date, not by album.
+Flickr can restrict `original size lookups <https://www.flickr.com/services/api/flickr.photos.getSizes.html>`_
+to the uploader. If you have permission and an OAuth login for the uploader,
+add their cache to ``[token-caches]`` under `Configuring accounts`_.
+
+In favorites mode, other configured caches are used only for media uploaded
+by their respective accounts; they don't change whose favorites are listed.
+Owner caches must already be authorized with the same API key as the primary
+account. A missing, invalid, or mismatched owner login stops the run without
+prompting. You can add or override an owner cache with the repeatable
+``--owner-token-cache ACCOUNT=DIRECTORY`` option.
+
+For a still photo without a matching owner cache, the script can use the
+original URL Flickr supplies in the favorites list. If Flickr doesn't supply
+an original URL, the script reports the failure rather than saving a smaller
+copy.
+
+An incomplete favorites run exits with status 2, appends failed IDs to
+``--error-file`` if supplied, and leaves ``.stamp`` unchanged. Rerun with
+``--keep-existing`` to avoid downloading successful files again, or pass the
+failed IDs to ``--favorites --download FILE`` with the same token options.
+When owner caches are supplied, retry by ID looks up the IDs in the primary
+account's current favorites, including older favorites. IDs no longer listed
+are reported as failures.
 
 Web Session Authentication
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Some photos and videos on Flickr may require additional authentication beyond
-the API token. It is a little unclear why this happens, but it seems to relate
-to videos, especially ones uploaded some time ago. It is possible that this is
-an unresolved issue with the way Flickr manages its media files in CDNs, but
-there is no official support channel for the API so we have to make some guesses.
-
-As of version 0.11, flickrbackup will notice when this happens and log a
-warning. As of version 0.12, there is support to identify the relevant missing
-files in a large download directly to make it easier to attempt to re-download
-them (see below).
-
-To make a redownload attempt more likely to work, flickrbackup supports using
-authenticated browser session data. This requires a manual log-in via a web
-browser (Chrome or Firefox), but for as long as this session remains valid,
-(a Flickr policy) it should then work without a browser (and potentially on
-a different machine, which means it is possible to performt the authentication
-on a desktop and copy the session file to a NAS or server that is performing
-regular backups).
+Some media downloads can fail even after the API returns a URL. A saved
+browser session can help authenticate the download, but it does not change
+API permissions. You can capture a session on a desktop and copy it to
+the machine that runs the backup.
 
 First, capture an authenticated session by launching a browser and logging in::
 
@@ -125,16 +132,13 @@ saved to ``session.json``.
 **Note:** This will only work in a windowed environment e.g. MacOS, Windows or
 a Linux desktop.
 
-**WARNING:** The session file contains sensitive authentication data, so it
-should be kept secure. Saving this data in plain text is not really great
-security practice, but there are few good generic options that would not make
-this script significantly more complicated to deploy and use. However, you are
-recommended to set file permissions so that only the user who will be running
-the script can read it, e.g.::
+**Warning:** The session file contains credentials. Keep it out of version
+control and restrict access to the account running the backup::
 
     $ chmod 600 session.json
 
-You can then use this session data for downloads::
+Pass the file with ``--web-session`` or configure it under `Configuring accounts`_.
+Capture a new session if it expires::
 
     $ flickrbackup.py --web-session session.json <other options as needed> /path/to/photos
 
@@ -158,15 +162,8 @@ If you want to specifically download these files, you can copy the first
 column of the CSV file to a text file and use it with the
 ``--download`` option. To do this on the command line::
 
-    $ cut -d',' -f1 missing.csv > redownload_missing.txt
+    $ tail -n +2 missing.csv | cut -d',' -f1 > redownload_missing.txt
     $ flickrbackup.py --download redownload_missing.txt --web-session session.json /path/to/photos
-
-In this example, we have also used the ``--web-session`` option to make it more
-likely to work (see above). There is no particular reason you can't pass
-`--web-session` to the script every time you run it, though it might be difficult to
-detect if and when the session is no longer valid. The return of unexpected 404 errors
-might be a good indication. In this case, authenticate again as above and replace the
-session file.
 
 If you are using the ``--favorites`` mode and have failed downloads
 (saved via ``--error-file``), you can retry them while preserving the favorites behavior
@@ -174,8 +171,8 @@ by combining ``--download`` and ``--favorites``::
 
     $ flickrbackup.py --download errors.txt --favorites /path/to/photos
 
-This ensures that retried downloads behave consistently with the original favorites
-backup (no set directories, store-once behavior).
+This keeps the same date-only layout. Use the same account settings as the
+original run.
 
 Known limitations
 -----------------
@@ -218,8 +215,53 @@ list. ``~`` is resolved against the home directory of the user running the scrip
 Note that OAuth tokens are tied to the API key, so after changing the key you may
 need to re-authorize (see above).
 
+Configuring accounts
+--------------------
+
+Add account paths to the same INI file (``~/.flickr/flickrbackup.ini`` by
+default, or pass ``--config``)::
+
+    [token-caches]
+    user1 = /data/dot-flickr-user1
+    user2 = /data/dot-flickr-user2
+
+    [web-sessions]
+    user1 = /data/web-session-user1.json
+    user2 = /data/web-session-user2.json
+
+Use Flickr usernames as keys (case-insensitive). Paths support ``~``;
+relative paths are relative to the INI file. Use ``--username`` to choose
+the primary account::
+
+    $ flickrbackup.py --username user1 --favorites /path/to/faves
+
+Use ``--from YYYY-MM-DD`` on the first incremental run. The selected account
+needs a token cache; its web session is optional. Explicit ``--token-cache``
+and ``--web-session`` override its configured paths. The OAuth login must match
+``--username``. To create a web session, use ``--obtain-web-session FILE`` and
+sign into the corresponding account in the browser.
+
+In favorites mode, a matching uploader's web session takes precedence for
+that uploader's downloads if their OAuth cache is configured and verified.
+Otherwise, downloads use the primary web session if one is available.
+
 Changelog
 ---------
+
+Version 0.13, released 2027-01-01
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* Select the primary account with ``--username`` and configure per-account
+  OAuth cache and browser session paths in the INI file.
+* Use the uploader's OAuth login for favorites backups and retries when a
+  matching cache is configured. Use ``--owner-token-cache`` to add or override
+  an uploader cache on the command line.
+* Use original URLs from the favorites list when available for still photos
+  without a matching cache. Report unavailable originals without stopping the
+  batch or advancing ``.stamp`` on an incomplete run.
+* Allow ``--find-missing`` without a backup date and correctly read metadata
+  URLs containing percent escapes.
+* Keep cached OAuth tokens when Flickr reports a temporary login error.
 
 Version 0.12.7, released 2026-11-20
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

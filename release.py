@@ -33,8 +33,10 @@ def get_current_version():
     return version_match.group(1)
 
 def bump_version(version):
-    """Bump the minor version number"""
+    """Bump the patch version, treating a two-part version as patch zero."""
     parts = version.split('.')
+    if len(parts) == 2:
+        parts.append('0')
     if len(parts) != 3:
         print(f"Error: Version format not supported: {version}")
         sys.exit(1)
@@ -63,43 +65,16 @@ def update_setup_py(new_version):
     print(f"Updated setup.py version to {new_version}")
 
 def update_readme_changelog(new_version):
-    """Add placeholder for new version in README changelog"""
-    readme = Path("README.md")
-    if not readme.exists():
-        print("Warning: README.md not found, skipping changelog update")
-        return
-    
-    content = readme.read_text()
-    
-    # Look for existing changelog section
-    changelog_patterns = [
-        r'(## Changelog\s*\n)',
-        r'(# Changelog\s*\n)',
-        r'(## Changes\s*\n)',
-        r'(# Changes\s*\n)',
-    ]
-    
-    new_entry = f"## Version {new_version}\n\n- \n\n"
-    
-    updated = False
-    for pattern in changelog_patterns:
-        if re.search(pattern, content, re.IGNORECASE):
-            new_content = re.sub(
-                pattern,
-                rf'\g<1>{new_entry}',
-                content,
-                flags=re.IGNORECASE
-            )
-            readme.write_text(new_content)
-            print(f"Added changelog placeholder for version {new_version}")
-            updated = True
-            break
-    
-    if not updated:
-        # Add changelog section at the end
-        content += f"\n\n## Changelog\n\n{new_entry}"
-        readme.write_text(content)
-        print(f"Created new changelog section with placeholder for version {new_version}")
+    """Add a placeholder at the top of the reStructuredText changelog."""
+    readme = Path("README.rst")
+    content = readme.read_text(encoding="utf-8")
+    heading = f"Version {new_version}, unreleased"
+    entry = f"{heading}\n{'~' * len(heading)}\n\n* TODO\n\n"
+    marker = "\nChangelog\n---------\n\n"
+    if marker not in content:
+        sys.exit("Error: Changelog section not found in README.rst")
+    readme.write_text(content.replace(marker, marker + entry, 1), encoding="utf-8")
+    print(f"Added changelog placeholder for version {new_version}")
 
 def main():
     print("🚀 Starting release process...")
@@ -142,7 +117,7 @@ def main():
     update_readme_changelog(new_version)
     
     # Commit version bump
-    run_command("git add setup.py README.md")
+    run_command("git add setup.py README.rst")
     run_command(f'git commit -m "Bump version to {new_version}"')
     run_command("git push")
     print(f"✅ Version bumped to {new_version} and committed")

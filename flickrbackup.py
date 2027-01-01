@@ -21,6 +21,7 @@ import tempfile
 import json
 import csv
 import configparser
+from urllib.parse import urlsplit
 
 
 FLICKR_API_KEY = "39b564af2057a7d014875e4939a292db"
@@ -30,6 +31,7 @@ DEFAULT_CONFIG_PATH = os.path.join('~', '.flickr', 'flickrbackup.ini')
 
 METADATA_EXTENSION = 'txt'
 STAMP_FILENAME = '.stamp'
+PHOTO_EXTRAS = "description,url_o,media,original_format,date_upload,date_taken,tags,machine_tags"
 
 dirlock = threading.RLock()
 
@@ -99,19 +101,22 @@ class Photo(object):
             )
 
     @classmethod
-    def fromSearchResult(cls, info, sizes, flickr_usernsid=None):
+    def fromSearchResult(cls, info, sizes, flickr_usernsid=None, *, original_url=None):
+        original_format = info.get('originalformat') or "jpg"
+        if original_url and info.get('media') != 'video':
+            original_format = Path(urlsplit(original_url).path).suffix.lstrip('.') or original_format
         return Photo(
                 id=info.get('id'),
-                url=cls.findOriginalImageURL(info, sizes, flickr_usernsid),
-                media=info.get('media'),
-                original_format=info.get('originalformat') or "jpg",
+                url=original_url or cls.findOriginalImageURL(info, sizes, flickr_usernsid),
+                media=info.get('media', 'photo'),
+                original_format=original_format,
                 title=info.get('title'),
-                description=info.find('description').text,
+                description=info.findtext('description') or None,
                 date_taken=info.get('datetaken'),
                 is_public=info.get('ispublic') == '1',
                 is_friend=info.get('isfriend') == '1',
                 is_family=info.get('isfamily') == '1',
-                tags=info.get('tags').split(' '),
+                tags=info.get('tags', '').split(' '),
                 flickr_usernsid=info.get('owner') or flickr_usernsid,
             )
 
@@ -155,7 +160,7 @@ def find_missing_files(directory, output_file, verbose=False):
                 
                 if not os.path.exists(media_path):
                     # Parse metadata file to get id and url
-                    config = configparser.ConfigParser()
+                    config = configparser.ConfigParser(interpolation=None)
                     try:
                         config.read(metadata_path, encoding='utf-8')
                         if 'Information' in config:
@@ -227,7 +232,7 @@ def obtain_web_session(output_file, browser='chrome', verbose=False):
 
 class FlickrBackup(object):
 
-    def __init__(self, destination, store_once=False, keep_existing=False, favorites=False, retry=1, verbose=False, token_cache=None, web_session=None, threaded=True, threadpoolsize=7, api_key=FLICKR_API_KEY, api_secret=FLICKR_API_SECRET):
+    def __init__(self, destination, store_once=False, keep_existing=False, favorites=False, retry=1, verbose=False, token_cache=None, web_session=None, threaded=True, threadpoolsize=7, api_key=FLICKR_API_KEY, api_secret=FLICKR_API_SECRET, owner_clients=None, *, username=None, owner_web_sessions=None):
         self.destination = destination
         self.api_key = api_key
         self.api_secret = api_secret
@@ -240,6 +245,9 @@ class FlickrBackup(object):
         self.token_cache = token_cache
         self.threaded = threaded
         self.web_session = web_session
+        self.owner_clients = owner_clients or {}
+        self.username = username
+        self.owner_web_sessions = owner_web_sessions or {}
 
         # Initialise connection to Flickr
         self.flickr_api, self.flickr_usernsid = self.retrieve_flickr_token()
@@ -296,10 +304,11 @@ class FlickrBackup(object):
             try:
                 # Set up session with cookies if available
                 session = requests.Session()
-                if self.web_session and 'cookies' in self.web_session:
-                    # Add Flickr cookies to the session
-                    for cookie in self.web_session['cookies']:
-                        if 'flickr' in cookie['domain']:
+                web_session = self.owner_web_sessions.get(photo.flickr_usernsid, self.web_session)
+                if web_session:
+                    for cookie in web_session.get('cookies', []):
+                        domain = cookie['domain'].lstrip('.').lower()
+                        if domain in ('flickr.com', 'staticflickr.com') or domain.endswith(('.flickr.com', '.staticflickr.com')):
                             session.cookies.set(
                                 cookie['name'], 
                                 cookie['value'], 
@@ -381,64 +390,119 @@ class FlickrBackup(object):
 
         return True
 
-    def run(self, min_date, error_file=None):
-        """Run a backup of all photos taken since min_date
-        """
+    def _iter_photo_results(self, min_date=None, *, log_total=False):
+        page = 1
+        if self.favorites:
+            list_items = self.flickr_api.favorites_getList
+            filters = {} if min_date is None else {
+                'min_fave_date': int(dateutil.parser.parse(min_date).timestamp()),
+            }
+        else:
+            list_items = self.flickr_api.photos_recentlyUpdated
+            filters = {'min_date': min_date}
 
-        dest_path = Path(self.destination)
-        dest_path.mkdir(exist_ok=True)
+        while True:
+            photos = list_items(extras=PHOTO_EXTRAS, per_page=500, page=page, **filters).find('photos')
+            if log_total and page == 1:
+                logger.info("Processing %s photos", photos.get('total'))
+            yield from photos.findall('photo')
+            if page >= int(photos.get('pages')):
+                return
+            page += 1
 
+    def _favorite_photo(self, item):
+        photo_id = item.get('id')
+        owner = item.get('owner')
+        is_video = item.get('media') == 'video'
+        original_url = None if is_video else item.get('url_o')
+        owner_api = self.owner_clients.get(owner)
+        if owner_api is None and owner == self.flickr_usernsid and not original_url:
+            owner_api = self.flickr_api
+
+        if owner_api is not None or is_video:
+            api = self.flickr_api if owner_api is None else owner_api
+            label = 'Video Original' if is_video else 'Original'
+            original_url = None
+            try:
+                sizes = api.photos_getSizes(photo_id=photo_id)
+            except flickrapi.exceptions.FlickrError as e:
+                if e.code not in (1, 2, 3):
+                    raise
+                logger.warning("Favorite %s: sizes lookup failed: %s", photo_id, e)
+            else:
+                for size in sizes.findall('sizes/size'):
+                    if size.get('label') == label and size.get('source'):
+                        original_url = size.get('source')
+                        break
+
+        if not original_url:
+            logger.warning("Favorite %s: Flickr did not provide an original download URL", photo_id)
+            return None
+        return Photo.fromSearchResult(item, None, flickr_usernsid=owner, original_url=original_url)
+
+    def _download_favorites(self, items, error_file, pending_ids=None):
         items_with_errors = []
+        unavailable_ids = []
         thread_pool = threadpool.ThreadPool(self.threadpoolsize)
 
-        page = 1
-        has_more_pages = True
-        total_printed = False
-
-
-        while has_more_pages:
-            recently_updated = self.flickr_api.favorites_getList(
-                min_fave_date=dateutil.parser.parse(min_date).strftime('%s'),
-                extras="description,url_o,media,original_format,date_upload,date_taken,tags,machine_tags",
-                per_page=500,
-                page=page
-            ).find('photos') if self.favorites else self.flickr_api.photos_recentlyUpdated(
-                min_date=min_date,
-                extras="description,url_o,media,original_format,date_upload,date_taken,tags,machine_tags",
-                per_page=500,
-                page=page
-            ).find('photos')
-
-            if page >= int(recently_updated.get('pages')):
-                has_more_pages = False
+        for item in items:
+            photo_id = item.get('id')
+            if pending_ids is not None:
+                if photo_id not in pending_ids:
+                    continue
+                pending_ids.remove(photo_id)
+            photo = self._favorite_photo(item)
+            if photo is None:
+                unavailable_ids.append(photo_id)
             else:
-                page += 1
-
-            if not total_printed:
-                logger.info("Processing %s photos", recently_updated.get('total'))
-                total_printed = True
-
-            for item in recently_updated.findall('photo'):
-                # Decorate with the Photo class
-                sizes = self.flickr_api.photos_getSizes(photo_id=item.get('id'))
-                photo = Photo.fromSearchResult(item, sizes, flickr_usernsid=self.flickr_usernsid)
-
-                if self.threaded:
-                    req = threadpool.WorkRequest(
-                        lambda p: self._initiate_download(p, items_with_errors),
-                        [photo],
-                        {}
-                    )
-                    thread_pool.putRequest(req)
-                else:
-                    self._initiate_download(photo, items_with_errors)
+                self._queue_download(photo, items_with_errors, thread_pool)
+            if pending_ids is not None and not pending_ids:
+                break
 
         thread_pool.wait()
 
+        if pending_ids:
+            logger.warning("IDs not found in the current favorites list: %s", ' '.join(sorted(pending_ids)))
+            unavailable_ids.extend(sorted(pending_ids))
+
+        success = True
+        if items_with_errors:
+            logger.warning("%d items could not be downloaded. Retrying %d times.", len(items_with_errors), self.max_retries)
+            success = self.retry(items_with_errors, error_file=error_file)
+
+        if unavailable_ids:
+            logger.error("%d requested favorites could not be resolved to an original download.",
+                         len(unavailable_ids))
+            self._write_error_ids(unavailable_ids, error_file)
+            success = False
+
+        return success
+
+    def _queue_download(self, photo, items_with_errors, thread_pool):
+        if self.threaded:
+            thread_pool.putRequest(threadpool.WorkRequest(
+                self._initiate_download, [photo, items_with_errors], {}
+            ))
+        else:
+            self._initiate_download(photo, items_with_errors)
+
+    def run(self, min_date, error_file=None):
+        """Run a backup of photos uploaded or updated (favorites: faved) since min_date."""
+        Path(self.destination).mkdir(exist_ok=True)
+        items = self._iter_photo_results(min_date, log_total=True)
+        if self.favorites:
+            return self._download_favorites(items, error_file)
+
+        items_with_errors = []
+        thread_pool = threadpool.ThreadPool(self.threadpoolsize)
+        for item in items:
+            sizes = self.flickr_api.photos_getSizes(photo_id=item.get('id'))
+            photo = Photo.fromSearchResult(item, sizes, flickr_usernsid=self.flickr_usernsid)
+            self._queue_download(photo, items_with_errors, thread_pool)
+        thread_pool.wait()
         if items_with_errors:
             logger.warning("%d items could not be downloaded. Retrying %d times.", len(items_with_errors), self.max_retries)
             return self.retry(items_with_errors, error_file=error_file)
-
         return True
 
     def download(self, ids, error_file=None):
@@ -447,6 +511,9 @@ class FlickrBackup(object):
 
         dest_path = Path(self.destination)
         dest_path.mkdir(exist_ok=True)
+
+        if self.favorites and self.owner_clients:
+            return not ids or self._download_favorites(self._iter_photo_results(), error_file, set(ids))
 
         items_with_errors = []
         thread_pool = threadpool.ThreadPool(self.threadpoolsize)
@@ -466,15 +533,7 @@ class FlickrBackup(object):
             
             photo = Photo.fromInfo(item.find('photo'), sizes.find('sizes'), flickr_usernsid=self.flickr_usernsid)
 
-            if self.threaded:
-                req = threadpool.WorkRequest(
-                    lambda p: self._initiate_download(p, items_with_errors),
-                    [photo],
-                    {}
-                )
-                thread_pool.putRequest(req)
-            else:
-                self._initiate_download(photo, items_with_errors)
+            self._queue_download(photo, items_with_errors, thread_pool)
 
         thread_pool.wait()
 
@@ -489,12 +548,16 @@ class FlickrBackup(object):
 
     def retrieve_flickr_token(self):
         flickr_api = flickrapi.FlickrAPI(self.api_key, self.api_secret, token_cache_location=self.token_cache)
+        login = None
 
         # Make sure the token is still valid if we have one
         if flickr_api.token_cache.token:
             try:
-                flickr_api.test.login()
-            except flickrapi.exceptions.FlickrError:
+                login = flickr_api.test.login()
+            except flickrapi.exceptions.FlickrError as e:
+                if e.code != 98:
+                    raise
+                logger.warning("Cached Flickr login is invalid; reauthorization is required")
                 flickr_api.flickr_oauth.token = None
                 del flickr_api.token_cache.token
 
@@ -508,7 +571,12 @@ class FlickrBackup(object):
             flickr_api.get_access_token(verifier)
 
         # Return token information
-        flickr_usernsid = flickr_api.token_cache.token.user_nsid
+        if self.username is not None:
+            if login is None:
+                login = flickr_api.test.login()
+            flickr_usernsid = verify_login(login, self.username, self.token_cache)
+        else:
+            flickr_usernsid = flickr_api.token_cache.token.user_nsid
         return (flickr_api, flickr_usernsid)
 
     def get_photo_sets(self, photo):
@@ -582,14 +650,17 @@ class FlickrBackup(object):
                 self.max_retries,
                 ' '.join([str(id) for id, _ in items_with_errors])
             )
-            if error_file:
-                with open(error_file, 'a') as ef:
-                    for id, _ in items_with_errors:
-                        print(id, file=ef)
+            self._write_error_ids((id for id, _ in items_with_errors), error_file)
 
             return False
 
         return True
+
+    def _write_error_ids(self, ids, error_file):
+        if error_file:
+            with open(error_file, 'a') as ef:
+                for id in ids:
+                    print(id, file=ef)
 
     def _initiate_download(self, photo, items_with_errors):
         """Helper method to handle threaded downloads of photos.
@@ -614,7 +685,32 @@ class FlickrBackup(object):
 # CLI
 #
 
-def load_api_credentials(config_path=None):
+def load_config(config_path):
+    path = Path(config_path or DEFAULT_CONFIG_PATH).expanduser()
+    config = configparser.ConfigParser()
+    config.optionxform = str.casefold
+    try:
+        with path.open(encoding='utf-8') as file:
+            config.read_file(file)
+    except FileNotFoundError:
+        if config_path is not None:
+            raise ValueError(f"Config file {path} does not exist") from None
+    except (configparser.Error, UnicodeError) as e:
+        raise ValueError(f"Invalid configuration in {path}: {type(e).__name__}") from None
+    return config, path
+
+
+def account_paths(config, config_path, section):
+    paths = {}
+    if config.has_section(section):
+        for username, value in config.items(section, raw=True):
+            if not value.strip():
+                raise ValueError(f"Missing path for {username} in [{section}] in {config_path}")
+            paths[username] = str(config_path.parent / Path(value).expanduser())
+    return paths
+
+
+def load_api_credentials(config, config_path):
     """Resolve the Flickr API key and secret.
 
     Precedence: environment variables (FLICKR_API_KEY / FLICKR_API_SECRET),
@@ -628,21 +724,130 @@ def load_api_credentials(config_path=None):
             raise ValueError("Both FLICKR_API_KEY and FLICKR_API_SECRET environment variables must be set")
         return env_key, env_secret, 'environment'
 
-    explicit = config_path is not None
-    path = os.path.expanduser(config_path or DEFAULT_CONFIG_PATH)
-    if os.path.exists(path):
-        config = configparser.ConfigParser()
-        config.read(path, encoding='utf-8')
+    try:
         key = config.get('flickr', 'api_key', fallback='').strip()
         secret = config.get('flickr', 'api_secret', fallback='').strip()
-        if key or secret:
-            if not (key and secret):
-                raise ValueError(f"Both api_key and api_secret must be set in the [flickr] section of {path}")
-            return key, secret, path
-    elif explicit:
-        raise ValueError(f"Config file {path} does not exist")
+    except configparser.InterpolationError:
+        raise ValueError(f"Invalid interpolation in the [flickr] section of {config_path}") from None
+    if key or secret:
+        if not (key and secret):
+            raise ValueError(f"Both api_key and api_secret must be set in the [flickr] section of {config_path}")
+        return key, secret, str(config_path)
 
     return FLICKR_API_KEY, FLICKR_API_SECRET, 'built-in defaults'
+
+
+def parse_owner_token_cache(value):
+    account, _, directory = value.partition('=')
+    if not account.strip() or not directory.strip():
+        raise argparse.ArgumentTypeError("expected ACCOUNT=DIRECTORY")
+    return account.strip(), os.path.expanduser(directory)
+
+
+def verify_login(login, account, directory):
+    user = login.find('user')
+    username = user.findtext('username') if user is not None else None
+    nsid = user.get('id') if user is not None else None
+    if not username or not nsid:
+        raise ValueError(f"Flickr did not identify the account for the OAuth token in {directory}")
+    if username.casefold() != account.casefold():
+        raise ValueError(f"OAuth token in {directory} belongs to {username}, not {account}")
+    return nsid
+
+
+def load_web_session(path):
+    try:
+        with open(path, encoding='utf-8') as file:
+            session = json.load(file)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"Could not load web session from {path}: {e}") from e
+    if not isinstance(session, dict) or not isinstance(session.get('cookies'), list):
+        raise ValueError(f"Web session {path} must contain a cookies list")
+    for cookie in session['cookies']:
+        if not isinstance(cookie, dict) or not all(
+                isinstance(cookie.get(key), str) for key in ('name', 'value', 'domain')):
+            raise ValueError(f"Invalid cookie in web session {path}")
+    logger.info("Loaded web session from %s", path)
+    return session
+
+
+def load_owner_clients(api_key, api_secret, owner_token_caches, web_session_paths=None):
+    clients = {}
+    sessions = {}
+    for account, directory in owner_token_caches:
+        if not Path(directory).is_dir():
+            raise ValueError(f"Owner token cache for {account} is not a directory: {directory}")
+        api = flickrapi.FlickrAPI(api_key, api_secret, token_cache_location=directory)
+        if not api.token_cache.token:
+            raise ValueError(f"No cached token for {account} in {directory}; authorize with --token-cache first")
+
+        try:
+            login = api.test.login()
+        except flickrapi.exceptions.FlickrError as e:
+            raise ValueError(f"Could not verify owner token for {account} in {directory}: {e}") from e
+        nsid = verify_login(login, account, directory)
+        if nsid in clients:
+            raise ValueError(f"Multiple owner token caches supplied for {account}")
+        clients[nsid] = api
+        if web_session_paths and account.casefold() in web_session_paths:
+            sessions[nsid] = load_web_session(web_session_paths[account.casefold()])
+    return clients, sessions
+
+
+def configure_backup(arguments: argparse.Namespace, destination: str) -> FlickrBackup:
+    config, config_path = load_config(arguments.config)
+    api_key, api_secret, api_source = load_api_credentials(config, config_path)
+    logger.debug("Using Flickr API credentials from %s", api_source)
+
+    username = arguments.username.casefold() if arguments.username is not None else None
+    use_account_paths = username is not None or arguments.favorites
+    token_paths = account_paths(config, config_path, 'token-caches') if use_account_paths else {}
+    session_paths = account_paths(config, config_path, 'web-sessions') if use_account_paths else {}
+    token_cache = token_paths.get(username) if username is not None else None
+    if arguments.token_cache:
+        token_cache = os.path.expanduser(arguments.token_cache)
+    if username is not None and not token_cache:
+        raise ValueError(f"No token cache for {arguments.username}; set one in [token-caches] or with --token-cache")
+    session_path = session_paths.get(username) if username is not None else None
+    if arguments.web_session:
+        session_path = os.path.expanduser(arguments.web_session)
+    web_session = load_web_session(session_path) if session_path else None
+
+    owner_caches = {}
+    if arguments.favorites:
+        primary_path = Path(token_cache or '~/.flickr').expanduser().resolve()
+        owner_caches = {account: path for account, path in token_paths.items()
+                        if username is not None or Path(path).resolve() != primary_path}
+        cli_owner_caches = {}
+        for account, path in arguments.owner_token_cache:
+            account_key = account.casefold()
+            if account_key == username:
+                raise ValueError(f"Use --token-cache to override the primary token cache for {account}")
+            if account_key in cli_owner_caches:
+                raise ValueError(f"Multiple --owner-token-cache values supplied for {account}")
+            cli_owner_caches[account_key] = path
+        if username is not None:
+            owner_caches.pop(username, None)
+        owner_caches.update(cli_owner_caches)
+    owner_clients, owner_web_sessions = load_owner_clients(api_key, api_secret, owner_caches.items(), session_paths)
+
+    return FlickrBackup(
+        destination,
+        store_once=arguments.favorites or arguments.store_once,
+        keep_existing=arguments.keep_existing,
+        favorites=arguments.favorites,
+        retry=arguments.retry,
+        verbose=arguments.verbose,
+        token_cache=token_cache,
+        web_session=web_session,
+        threaded=arguments.threaded,
+        api_key=api_key,
+        api_secret=api_secret,
+        owner_clients=owner_clients,
+        username=arguments.username,
+        owner_web_sessions=owner_web_sessions,
+    )
+
 
 def main():
     # Process command line arguments
@@ -671,7 +876,11 @@ def main():
     parser.add_argument('-v', '--verbose', action='store_true', help='Log progress information')
     
     parser.add_argument('--token-cache', dest='token_cache', help="Path to a directory where the login token data will be stored. Must be secure. Defaults to ~/.flickr")
-    parser.add_argument('--config', help=f"Path to a config file with a [flickr] section containing api_key and api_secret. Defaults to {DEFAULT_CONFIG_PATH}. The FLICKR_API_KEY and FLICKR_API_SECRET environment variables take precedence.")
+    parser.add_argument('--username', help='Select the primary Flickr account and its configured token cache and web session')
+    parser.add_argument('--owner-token-cache', action='append', type=parse_owner_token_cache,
+                        default=[], metavar='ACCOUNT=DIRECTORY',
+                        help='Use a cached OAuth login for this uploader in favorites mode. May be repeated.')
+    parser.add_argument('--config', help=f"Path to the Flickr configuration file. Defaults to {DEFAULT_CONFIG_PATH}.")
     parser.add_argument('--web-session', help='Path to a session file created by --obtain-web-session to enable authenticated downloads')
     parser.add_argument('--single-threaded', action='store_false', dest='threaded', help='Run in single-threaded mode (for debugging purposes)')
     parser.add_argument('--browser', choices=['chrome', 'firefox'], default='chrome', help='Browser to use for web session capture (default: chrome)')
@@ -680,31 +889,22 @@ def main():
 
     arguments = parser.parse_args()
 
+    if arguments.owner_token_cache and (
+            not arguments.favorites or arguments.find_missing or arguments.obtain_web_session):
+        parser.error("--owner-token-cache requires --favorites in backup or download mode")
+    if arguments.username is not None:
+        arguments.username = arguments.username.strip()
+        if not arguments.username:
+            parser.error("--username cannot be empty")
+        if arguments.find_missing or arguments.obtain_web_session:
+            parser.error("--username is only used in backup or download mode")
+
     # Validate that destination is provided for operations that need it
     if not arguments.obtain_web_session and not arguments.destination:
         parser.error("destination is required except when using --obtain-web-session")
 
     destination = arguments.destination or ""
     
-    # Validate that --from or .stamp file is required for modes other than --download
-    if not arguments.download and not arguments.from_date and destination:
-        stamp_path = Path(destination) / STAMP_FILENAME
-        if not stamp_path.exists():
-            parser.error("--from is required when no previous backup timestamp is found")
-    
-    success = False
-    web_session_data = None
-
-    # Load web session if provided
-    if arguments.web_session:
-        try:
-            with open(arguments.web_session, 'r') as f:
-                web_session_data = json.load(f)
-            logger.info(f"Loaded web session from {arguments.web_session}")
-        except Exception as e:
-            logger.error(f"Could not load web session from {arguments.web_session}: {str(e)}")
-            sys.exit(1)
-
     # Setup logging
     log_level = logging.DEBUG if arguments.verbose else logging.INFO
     logger.setLevel(log_level)
@@ -730,13 +930,6 @@ def main():
     for handler in handlers:
         logger.addHandler(handler)
 
-    try:
-        api_key, api_secret, api_source = load_api_credentials(arguments.config)
-    except (ValueError, configparser.Error) as e:
-        logger.error(f"Could not load Flickr API credentials: {e}")
-        sys.exit(1)
-    logger.debug(f"Using Flickr API credentials from {api_source}")
-
     # Run
     if arguments.obtain_web_session:
         logger.info("Launching browser to obtain Flickr session data...")
@@ -746,60 +939,40 @@ def main():
         logger.info("Searching for missing media files...")
         success = find_missing_files(destination, arguments.find_missing, arguments.verbose)
     
-    elif arguments.download:
-        if not os.path.exists(arguments.download):
-            logger.error("Download directory %s does not exist.", arguments.download)
-            sys.exit(1)
-
-        logger.info("Running backup of images found in %s", arguments.download)
-        with open(arguments.download, 'r') as f:
-            ids = [id.strip() for id in f.readlines() if id.strip() and not id.strip().startswith('#')]
-
-        backup = FlickrBackup(destination,
-                store_once=True if arguments.favorites else arguments.store_once,  # favorites mode always uses store_once
-                keep_existing=arguments.keep_existing,
-                favorites=arguments.favorites,  # Pass favorites flag to maintain consistent behavior
-                retry=arguments.retry,
-                verbose=arguments.verbose,
-                token_cache=arguments.token_cache,
-                web_session=web_session_data,
-                threaded=arguments.threaded,
-                api_key=api_key,
-                api_secret=api_secret,
-            )
-        success = backup.download(ids, arguments.error_file)
     else:
+        if arguments.download:
+            if not os.path.exists(arguments.download):
+                logger.error("Download file %s does not exist.", arguments.download)
+                sys.exit(1)
+            logger.info("Running backup of images found in %s", arguments.download)
+            with open(arguments.download, 'r') as f:
+                ids = [id.strip() for id in f if id.strip() and not id.strip().startswith('#')]
+        else:
+            stamp_path = Path(destination) / STAMP_FILENAME
+            from_date = arguments.from_date
+            if not from_date and stamp_path.exists():
+                from_date = stamp_path.read_text().strip()
+            if not from_date:
+                parser.error("--from is required when no previous backup timestamp is found")
 
-        # Figure out the start date
-        from_date = arguments.from_date
-        stamp_path = Path(destination) / STAMP_FILENAME
-        if not from_date and stamp_path.exists():
-            from_date = stamp_path.read_text().strip()
-        if not from_date:
-            logger.error(f"No start date specified and no previous time stamp found in {stamp_path}")
+        try:
+            backup = configure_backup(arguments, destination)
+        except (ValueError, flickrapi.exceptions.FlickrError, OSError) as e:
+            logger.error("Could not configure Flickr backup: %s", e)
             sys.exit(1)
 
-        if arguments.favorites:        
-            logger.info(f"Running backup of favorites added since {from_date}")
+        if arguments.download:
+            success = backup.download(ids, arguments.error_file)
         else:
-            logger.info(f"Running backup of images updated since {from_date}")
+            if arguments.favorites:
+                logger.info(f"Running backup of favorites added since {from_date}")
+            else:
+                logger.info(f"Running backup of images updated since {from_date}")
 
-        backup = FlickrBackup(destination,
-                store_once=True if arguments.favorites else arguments.store_once,  # favorites mode always uses store_once
-                keep_existing=arguments.keep_existing,
-                favorites=arguments.favorites,
-                retry=arguments.retry,
-                verbose=arguments.verbose,
-                token_cache=arguments.token_cache,
-                web_session=web_session_data,
-                threaded=arguments.threaded,
-                api_key=api_key,
-                api_secret=api_secret,
-            )
-
-        today = datetime.date.today().isoformat() # do this before running the backup in case it spans more than one day!
-        success = backup.run(from_date, arguments.error_file)
-        stamp_path.write_text(today)
+            today = datetime.date.today().isoformat()
+            success = backup.run(from_date, arguments.error_file)
+            if success or not arguments.favorites:
+                stamp_path.write_text(today)
 
     if not success:
         logger.info("Done, with errors.")
